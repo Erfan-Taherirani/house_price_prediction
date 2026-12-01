@@ -1,6 +1,7 @@
 # California Housing — Preprocessing & Feature Data Card
 
-**Status:** v1.0 · **Dataset:** 1990 California census housing districts · **Task:** predict `median_house_value`
+- **Dataset:** 1990 California census housing districts ·
+- **Task:** predict `median_house_value`
 
 ## 1. Overview
 
@@ -88,10 +89,10 @@ Apply `log1p(x) = log(1 + x)` to `total_rooms`, `total_bedrooms`, `population`, 
 
 For median age `a` and anchor age `c`, calculate
 
-\[
+$$
 \operatorname{RBF}(a,c)=\exp\big(-\gamma_{age}(a-c)^2\big),
 \quad c\in\{16,35\},\quad \gamma_{age}=0.1.
-\]
+$$
 
 Similarity is highest when a district's age is near an anchor. These two features allow a model to distinguish age neighborhoods without requiring a purely linear relationship. **16 and 35 are chosen anchors, not verified modes**; validate them against the training distribution and predictive results. The original age is also retained.
 
@@ -103,10 +104,10 @@ After median imputation of `latitude` and `longitude`:
 2. Save the 10 cluster centers as fitted transformer state.
 3. For each observation coordinate `p` and center `\mu_k`, calculate
 
-\[
+$$
 \operatorname{similarity}_k(p)=\exp\big(-\gamma_{geo}\lVert p-\mu_k\rVert^2\big),
 \quad \gamma_{geo}=0.1.
-\]
+$$
 
 **Why:** locations near similar geographic centers may share characteristics associated with housing values. The result is a **continuous similarity**, not a hard cluster label. Geographic distances here are Euclidean **in latitude/longitude degrees**; they are not geodesic distances. Cluster count and gamma are tunable, not proven optimal.
 

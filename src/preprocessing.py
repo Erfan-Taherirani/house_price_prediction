@@ -198,6 +198,10 @@ def age_feature_names(transformer, input_features):
     return ["age_similarity_16", "age_similarity_35"]
 
 
+def float_to_int(X: np.ndarray):
+    return X.astype(int)
+
+
 # -------------------------------------------------------
 # 3. Reusable numerical pipeline
 # -------------------------------------------------------
@@ -257,6 +261,10 @@ def make_preprocessor(
         feature_names_out=age_feature_names
     )
 
+    float_to_int_transformer = FunctionTransformer(
+        float_to_int,
+        feature_names_out="one-to-one"
+    )
     categorical_pipeline = Pipeline([
         ("imputer", SimpleImputer(
             strategy="most_frequent",
@@ -265,7 +273,8 @@ def make_preprocessor(
         ("onehot", OneHotEncoder(
             handle_unknown="ignore",
             sparse_output=False
-        ))
+        )),
+        ("float_to_int", float_to_int_transformer)
     ])
 
     features = ColumnTransformer(

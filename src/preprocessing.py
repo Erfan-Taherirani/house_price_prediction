@@ -1,20 +1,15 @@
-import pandas as pd
 import numpy as np
-import seaborn as sns
-import matplotlib.pyplot as plt
-from pandas.api.types import (
-    is_bool_dtype,
-    is_numeric_dtype,
-    is_object_dtype,
-    is_string_dtype
-)
-from sklearn.compose import ColumnTransformer, make_column_selector
-from sklearn.pipeline import Pipeline
+import pandas as pd
+from pandas.api.types import (is_bool_dtype, is_numeric_dtype, is_object_dtype,
+                              is_string_dtype)
 from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.preprocessing import FunctionTransformer, StandardScaler, OneHotEncoder
-from sklearn.metrics.pairwise import rbf_kernel
-from sklearn.impute import SimpleImputer
 from sklearn.cluster import KMeans
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.metrics.pairwise import rbf_kernel
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import (FunctionTransformer, OneHotEncoder,
+                                   StandardScaler)
 from sklearn.utils.validation import check_is_fitted
 
 
@@ -219,7 +214,7 @@ def make_numeric_pipeline(transformer=None, *, scale=True):
         steps.append(("transform", transformer))
 
     if scale:
-        steps.append(("scaler", StandardScaler()))
+        steps.append(("scaler", StandardScaler())) # type: ignore
 
     return Pipeline(steps)
 

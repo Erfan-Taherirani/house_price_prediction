@@ -1,32 +1,34 @@
-from time import perf_counter
+from functools import partial
 from pprint import pprint
+from time import perf_counter
 
 import numpy as np
-import pandas as pd
 import optuna
-
+import pandas as pd
+from joblib import parallel_config
+from optuna.samplers import TPESampler
 from sklearn.base import clone
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.dummy import DummyRegressor
-from sklearn.ensemble import (
-    AdaBoostRegressor,
-    GradientBoostingRegressor,
-    HistGradientBoostingRegressor,
-    RandomForestRegressor,
-)
+from sklearn.ensemble import (AdaBoostRegressor, ExtraTreesRegressor,
+                              GradientBoostingRegressor,
+                              HistGradientBoostingRegressor,
+                              RandomForestRegressor)
+from sklearn.feature_selection import SelectFromModel
 from sklearn.linear_model import LinearRegression
-from sklearn.metrics import root_mean_squared_error
+from sklearn.metrics import (explained_variance_score, make_scorer,
+                             mean_absolute_error,
+                             mean_absolute_percentage_error,
+                             mean_squared_error, median_absolute_error,
+                             r2_score, root_mean_squared_error)
+from sklearn.model_selection import KFold, cross_validate
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import Pipeline, make_pipeline
-from sklearn.preprocessing import StandardScaler, FunctionTransformer
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 from sklearn.svm import SVR
 from sklearn.tree import DecisionTreeRegressor
-from xgboost import XGBRegressor
-from sklearn.model_selection import KFold, cross_validate
-from joblib import parallel_config
-from sklearn.preprocessing import FunctionTransformer
-from optuna.samplers import TPESampler
 from threadpoolctl import threadpool_limits
+from xgboost import XGBRegressor
 
 
 def sanitize_feature_names(feature_names) -> pd.Index:
@@ -364,10 +366,43 @@ def suggest_params(trial: optuna.Trial, name: str) -> dict:
     raise ValueError(f"Unsupported model: {name}")
 
 
+def suggest_joint_params(trial: optuna.Trial, name: str) -> dict:
+    """Suggest preprocessing and estimator hyperparameters."""
+
+    return {
+        "n_clusters": trial.suggest_int(
+            "n_clusters", 5, 40, step=5
+        ),
+        **suggest_params(trial, name),
+    }
+
+
 def configure_pipeline(name: str, base_pipeline: Pipeline, params: dict) -> Pipeline:
-    """Clone a pipeline and configure its estimator hyperparameters."""
+    """Configure preprocessing and estimator hyperparameters."""
 
     estimator = clone(base_pipeline)
+    params = params.copy()
+
+    if "n_clusters" in params:
+        n_clusters = params.pop("n_clusters")
+        preprocessor_name = estimator.steps[0][0]
+
+        cluster_keys = [
+            key
+            for key in estimator.get_params(deep=True)
+            if key.startswith(f"{preprocessor_name}__")
+            and key.endswith("__n_clusters")
+        ]
+
+        if len(cluster_keys) != 1:
+            raise ValueError(
+                "Expected exactly one geographical n_clusters parameter. "
+                f"Found: {cluster_keys}"
+            )
+
+        estimator.set_params(**{
+            cluster_keys[0]: n_clusters
+        })
 
     prefix = estimator.steps[-1][0] + "__"
 
@@ -382,7 +417,7 @@ def configure_pipeline(name: str, base_pipeline: Pipeline, params: dict) -> Pipe
     return estimator
 
 
-def evaluate_cv(estimator: Pipeline, X, y, splits, n_jobs: int = 2, return_train_score: bool = False) -> dict:
+def evaluate_cv(estimator: Pipeline, X, y, splits, n_jobs: int = 2, return_train_score: bool = False, return_estimator: bool = False, scoring="neg_root_mean_squared_error") -> dict:
     """Evaluate a pipeline using fixed cross-validation splits."""
 
     estimator = clone(estimator)
@@ -405,8 +440,9 @@ def evaluate_cv(estimator: Pipeline, X, y, splits, n_jobs: int = 2, return_train
             X,
             y,
             cv=splits,
-            scoring="neg_root_mean_squared_error",
+            scoring=scoring,
             return_train_score=return_train_score,
+            return_estimator=return_estimator,
             n_jobs=n_jobs,
             error_score="raise",
         )
@@ -416,7 +452,7 @@ def tune_model(name: str, models: dict[str, Pipeline], X_train, y_train, splits,
     """Optimize a regression pipeline and evaluate its best configuration."""
 
     def objective(trial: optuna.Trial) -> float:
-        params = suggest_params(trial, name)
+        params = suggest_joint_params(trial, name)
 
         estimator = configure_pipeline(
             name,
@@ -509,3 +545,375 @@ def display_tuning_result(study: optuna.Study, result: dict) -> None:
     print(f"Mean fitting time: {result['mean_fit_seconds']:.2f}s")
     print(f"Total tuning time: {result['tuning_seconds'] / 60:.2f} minutes")
     print(f"Completed trials:  {result['n_trials']}")
+
+
+def feature_budget(X, *, fraction: float) -> int:
+    """Calculate the number of features to retain."""
+    return max(1, int(np.ceil(X.shape[1] * fraction)))
+
+
+def build_feature_selection_pipeline(base_pipeline: Pipeline, fraction: float, random_state: int = 42) -> Pipeline:
+    """Insert a model-based feature selector into an existing pipeline."""
+
+    if not 0 < fraction <= 1:
+        raise ValueError("fraction must be in the interval (0, 1].")
+
+    candidate = clone(base_pipeline)
+
+    if fraction == 1.0:
+        return candidate
+
+    selector = SelectFromModel(
+        estimator=ExtraTreesRegressor(
+            n_estimators=100,
+            max_depth=12,
+            min_samples_leaf=5,
+            random_state=random_state,
+            n_jobs=1,
+        ),
+        threshold=-np.inf,
+        max_features=partial(
+            feature_budget,
+            fraction=fraction,
+        ),
+    ).set_output(transform="pandas")
+
+    return Pipeline(
+        steps=[
+            *candidate.steps[:-1],
+            ("feature_selection", selector),
+            candidate.steps[-1],
+        ],
+        memory=candidate.memory,
+        verbose=candidate.verbose,
+    )
+
+
+def evaluate_feature_selection(models: dict[str, Pipeline], X_train, y_train, splits, fractions: tuple = (1.0, 0.9, 0.75, 0.5), n_jobs: int = 2, random_state: int = 42) -> tuple[dict, pd.DataFrame]:
+    """Compare feature-selection configurations using cross-validation."""
+
+    candidates = {}
+    results = []
+
+    total = len(models) * len(fractions)
+    completed = 0
+    start = perf_counter()
+
+    for name, model in models.items():
+
+        print(f"\nEvaluating {name}", flush=True)
+
+        for fraction in fractions:
+
+            completed += 1
+
+            print(
+                f"[{completed}/{total}] "
+                f"Retaining {fraction:.0%} of features...",
+                flush=True,
+            )
+
+            pipeline = build_feature_selection_pipeline(
+                model,
+                fraction=fraction,
+                random_state=random_state,
+            )
+
+            scores = evaluate_cv(
+                pipeline,
+                X_train,
+                y_train,
+                splits,
+                n_jobs=n_jobs,
+                return_train_score=True,
+                return_estimator=True,
+            )
+
+            train_rmse = -scores["train_score"]
+            val_rmse = -scores["test_score"]
+
+            feature_counts = [
+                estimator.steps[-1][1].n_features_in_
+                for estimator in scores["estimator"]
+            ]
+
+            result = {
+                "model": name,
+                "feature_fraction": fraction,
+                "mean_n_features": np.mean(feature_counts),
+                "mean_train_rmse": train_rmse.mean(),
+                "mean_val_rmse": val_rmse.mean(),
+                "std_val_rmse": val_rmse.std(ddof=1),
+                "rmse_gap": val_rmse.mean() - train_rmse.mean(),
+                "mean_fit_seconds": scores["fit_time"].mean(),
+            }
+
+            candidates[(name, fraction)] = pipeline
+            results.append(result)
+
+            print(
+                f"  Features: {result['mean_n_features']:.1f} | "
+                f"Validation RMSE: ${result['mean_val_rmse']:,.2f}",
+                flush=True,
+            )
+
+    results_df = (
+        pd.DataFrame(results)
+        .sort_values("mean_val_rmse")
+        .reset_index(drop=True)
+    )
+
+    print(
+        f"\nFeature selection completed successfully.\n"
+        f"Configurations evaluated: {completed}/{total}\n"
+        f"Total time: {(perf_counter() - start) / 60:.2f} minutes",
+        flush=True,
+    )
+
+    return candidates, results_df
+
+
+def build_tuning_comparison(cv_results: pd.DataFrame, tuning_results: dict) -> pd.DataFrame:
+    """Compare baseline and optimized regression performance."""
+
+    baseline = cv_results[
+        [
+            "model",
+            "mean_train_rmse",
+            "mean_val_rmse",
+            "rmse_gap",
+            "mean_fit_seconds",
+        ]
+    ].rename(columns={
+        "mean_train_rmse": "baseline_train_rmse",
+        "mean_val_rmse": "baseline_val_rmse",
+        "rmse_gap": "baseline_rmse_gap",
+        "mean_fit_seconds": "baseline_fit_seconds",
+    })
+
+    tuned = pd.DataFrame(tuning_results.values()).rename(columns={
+        "mean_train_rmse": "tuned_train_rmse",
+        "mean_val_rmse": "tuned_val_rmse",
+        "std_val_rmse": "tuned_val_rmse_std",
+        "rmse_gap": "tuned_rmse_gap",
+        "mean_fit_seconds": "tuned_fit_seconds",
+    })
+
+    comparison = tuned.merge(
+        baseline,
+        on="model",
+        how="left",
+        validate="one_to_one",
+    )
+
+    if comparison["baseline_val_rmse"].isna().any():
+        raise ValueError("Baseline results are missing for some tuned models.")
+
+    comparison["rmse_reduction"] = (
+        comparison["baseline_val_rmse"]
+        - comparison["tuned_val_rmse"]
+    )
+
+    comparison["improvement_pct"] = (
+        comparison["rmse_reduction"]
+        / comparison["baseline_val_rmse"]
+        * 100
+    )
+
+    comparison["tuning_minutes"] = (
+        comparison["tuning_seconds"] / 60
+    )
+
+    columns = [
+        "model",
+        "baseline_val_rmse",
+        "tuned_val_rmse",
+        "rmse_reduction",
+        "improvement_pct",
+        "baseline_train_rmse",
+        "tuned_train_rmse",
+        "tuned_val_rmse_std",
+        "baseline_rmse_gap",
+        "tuned_rmse_gap",
+        "baseline_fit_seconds",
+        "tuned_fit_seconds",
+        "tuning_minutes",
+        "n_trials",
+    ]
+
+    return (
+        comparison[columns]
+        .sort_values("tuned_val_rmse")
+        .reset_index(drop=True)
+    )
+
+
+def summarize_cv_metrics(scores: dict) -> pd.DataFrame:
+    """Summarize training and validation regression metrics."""
+
+    results = []
+
+    for name, (_, higher_is_better) in REGRESSION_METRICS.items():
+
+        sign = 1 if higher_is_better else -1
+
+        train_scores = sign * scores[f"train_{name}"]
+        val_scores = sign * scores[f"test_{name}"]
+
+        results.append({
+            "metric": name,
+            "train_mean": train_scores.mean(),
+            "train_std": train_scores.std(ddof=1),
+            "val_mean": val_scores.mean(),
+            "val_std": val_scores.std(ddof=1),
+        })
+
+    return pd.DataFrame(results).set_index("metric")
+
+
+# Metric function and whether higher values are better.
+REGRESSION_METRICS = {
+    "MSE": (mean_squared_error, False),
+    "RMSE": (root_mean_squared_error, False),
+    "MAE": (mean_absolute_error, False),
+    "MedAE": (median_absolute_error, False),
+    "MAPE": (mean_absolute_percentage_error, False),
+    "R2": (r2_score, True),
+    "Explained variance": (explained_variance_score, True),
+}
+
+REGRESSION_SCORERS = {
+    name: make_scorer(metric, greater_is_better=higher_is_better)
+    for name, (metric, higher_is_better) in REGRESSION_METRICS.items()
+}
+
+
+def train_final_model(name: str, base_pipeline: Pipeline, previous_params: dict, feature_fraction: float, X_train, y_train, splits, n_trials: int = 20, n_jobs: int = 2, random_state: int = 42, retune: bool = True) -> dict:
+    """Optimize, evaluate, and fit the final regression pipeline."""
+
+    if retune and n_trials < 1:
+        raise ValueError("n_trials must be at least 1.")
+
+    def build_candidate(params: dict) -> Pipeline:
+        """Configure preprocessing, feature selection, and regression."""
+
+        configured_pipeline = configure_pipeline(
+            name,
+            base_pipeline,
+            params,
+        )
+
+        return build_feature_selection_pipeline(
+            configured_pipeline,
+            fraction=feature_fraction,
+            random_state=random_state,
+        )
+
+    def objective(trial: optuna.Trial) -> float:
+        """Minimize mean cross-validation RMSE."""
+
+        params = suggest_joint_params(trial, name)
+        candidate = build_candidate(params)
+
+        scores = evaluate_cv(
+            candidate,
+            X_train,
+            y_train,
+            splits,
+            n_jobs=n_jobs,
+        )
+
+        return float(-scores["test_score"].mean())
+
+    process_start = perf_counter()
+    best_params = previous_params.copy()
+    study = None
+
+    print(f"Selected model: {name}")
+    print(f"Feature fraction: {feature_fraction:.0%}", flush=True)
+
+    # Stage 1: Hyperparameter optimization.
+    if retune:
+        print("\n[1/3] Optimizing the final pipeline...", flush=True)
+
+        study = optuna.create_study(
+            study_name=f"final_{name}",
+            direction="minimize",
+            sampler=TPESampler(seed=random_state),
+        )
+
+        # Evaluate the previously discovered configuration first.
+        study.enqueue_trial(best_params)
+
+        study.optimize(
+            objective,
+            n_trials=n_trials,
+            n_jobs=1,
+            show_progress_bar=True,
+        )
+
+        best_params = study.best_params.copy()
+
+        print("Optimization completed successfully.", flush=True)
+
+    else:
+        print("\n[1/3] Reusing previously optimized parameters.", flush=True)
+
+    final_pipeline = build_candidate(best_params)
+
+    # Stage 2: Comprehensive cross-validation evaluation.
+    print("\n[2/3] Evaluating the final configuration...", flush=True)
+
+    scores = evaluate_cv(
+        final_pipeline,
+        X_train,
+        y_train,
+        splits,
+        n_jobs=n_jobs,
+        return_train_score=True,
+        scoring=REGRESSION_SCORERS,
+    )
+
+    cv_metrics = summarize_cv_metrics(scores)
+
+    print("\nCross-validation results:")
+    print(cv_metrics.round(4).to_string())
+
+    # Stage 3: Fit on the complete training dataset.
+    print("\n[3/3] Fitting on the entire training dataset...", flush=True)
+
+    fit_start = perf_counter()
+
+    final_pipeline.fit(X_train, y_train)
+
+    fit_seconds = perf_counter() - fit_start
+
+    # Retrieve the actual features used by the fitted regressor.
+    transformed_sample = final_pipeline[:-1].transform(
+        X_train.iloc[:1]
+    )
+
+    selected_features = transformed_sample.columns.tolist()
+
+    total_seconds = perf_counter() - process_start
+
+    print(
+        f"\nFinal model training completed successfully.\n"
+        f"Selected features: {len(selected_features)}\n"
+        f"Final fitting time: {fit_seconds:.2f}s\n"
+        f"Total execution time: {total_seconds / 60:.2f} minutes",
+        flush=True,
+    )
+
+    return {
+        "model": name,
+        "pipeline": final_pipeline,
+        "study": study,
+        "best_params": best_params,
+        "feature_fraction": feature_fraction,
+        "selected_features": selected_features,
+        "cv_metrics": cv_metrics,
+        "mean_cv_fit_seconds": scores["fit_time"].mean(),
+        "fit_seconds": fit_seconds,
+        "total_seconds": total_seconds,
+    }

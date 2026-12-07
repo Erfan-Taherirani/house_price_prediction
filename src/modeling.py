@@ -1,3 +1,6 @@
+"""
+This module consists of used functions for modeling in this project.
+"""
 from functools import partial
 from pprint import pprint
 from time import perf_counter
@@ -9,6 +12,7 @@ from joblib import parallel_config
 from optuna.samplers import TPESampler
 from sklearn.base import clone
 from sklearn.compose import TransformedTargetRegressor
+from sklearn.decomposition import PCA
 from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import (AdaBoostRegressor, ExtraTreesRegressor,
                               GradientBoostingRegressor,
@@ -212,101 +216,6 @@ def fit_and_evaluate_train(models: dict[str, Pipeline], X_train, y_train, verbos
     return fitted_models, results_df
 
 
-def cross_validate_models(models: dict[str, Pipeline], X_train, y_train, cv: KFold | None = None, n_jobs: int = 2, verbose: bool = True) -> pd.DataFrame:
-    """Evaluate regression pipelines using cross-validation and RMSE."""
-
-    if cv is None:
-        cv = KFold(n_splits=5, shuffle=True, random_state=42)
-
-    splits = list(cv.split(X_train, y_train))
-    results = []
-
-    total_models = len(models)
-    n_folds = len(splits)
-    process_start = perf_counter()
-
-    if verbose:
-        print(
-            f"Starting {n_folds}-fold cross-validation...\n"
-            f"Models: {total_models} | Total fits: {total_models * n_folds}\n",
-            flush=True,
-        )
-
-    with parallel_config(backend="loky", inner_max_num_threads=1):
-
-        for index, (name, model) in enumerate(models.items(), start=1):
-
-            if verbose:
-                print(
-                    f"[{index}/{total_models}] Cross-validating {name}...",
-                    flush=True,
-                )
-
-            start = perf_counter()
-            estimator = clone(model)
-
-            # Prevent nested parallelism.
-            thread_params = {
-                key: 1
-                for key in estimator.get_params(deep=True)
-                if key == "n_jobs" or key.endswith("__n_jobs")
-            }
-            estimator.set_params(**thread_params)
-
-            scores = cross_validate(
-                estimator,
-                X_train,
-                y_train,
-                cv=splits,
-                scoring="neg_root_mean_squared_error",
-                return_train_score=True,
-                n_jobs=n_jobs,
-                error_score="raise",
-            )
-
-            train_rmse = -scores["train_score"]
-            val_rmse = -scores["test_score"]
-
-            results.append({
-                "model": name,
-                "mean_train_rmse": train_rmse.mean(),
-                "mean_val_rmse": val_rmse.mean(),
-                "std_val_rmse": val_rmse.std(ddof=1),
-                "rmse_gap": val_rmse.mean() - train_rmse.mean(),
-                "mean_fit_seconds": scores["fit_time"].mean(),
-            })
-
-            if verbose:
-                elapsed = perf_counter() - start
-
-                print(
-                    f"  All {n_folds} folds completed in {elapsed:.2f}s.\n"
-                    f"  Mean training RMSE:   ${train_rmse.mean():,.2f}\n"
-                    f"  Mean validation RMSE: ${val_rmse.mean():,.2f}\n"
-                    f"  Validation RMSE SD:   ${val_rmse.std(ddof=1):,.2f}\n",
-                    flush=True,
-                )
-
-    results_df = (
-        pd.DataFrame(results)
-        .sort_values("mean_val_rmse")
-        .reset_index(drop=True)
-    )
-
-    if verbose:
-        elapsed = perf_counter() - process_start
-
-        print(
-            f"Cross-validation completed successfully.\n"
-            f"Models evaluated: {total_models}/{total_models}\n"
-            f"Total fits completed: {total_models * n_folds}\n"
-            f"Total execution time: {elapsed:.2f}s",
-            flush=True,
-        )
-
-    return results_df
-
-
 def suggest_params(trial: optuna.Trial, name: str) -> dict:
     """Suggest model-specific hyperparameters."""
 
@@ -415,37 +324,6 @@ def configure_pipeline(name: str, base_pipeline: Pipeline, params: dict) -> Pipe
     })
 
     return estimator
-
-
-def evaluate_cv(estimator: Pipeline, X, y, splits, n_jobs: int = 2, return_train_score: bool = False, return_estimator: bool = False, scoring="neg_root_mean_squared_error") -> dict:
-    """Evaluate a pipeline using fixed cross-validation splits."""
-
-    estimator = clone(estimator)
-
-    # Prevent nested parallelism.
-    thread_params = {
-        key: 1
-        for key in estimator.get_params(deep=True)
-        if key == "n_jobs" or key.endswith("__n_jobs")
-    }
-
-    estimator.set_params(**thread_params)
-
-    with threadpool_limits(limits=1), parallel_config(
-        backend="loky",
-        inner_max_num_threads=1,
-    ):
-        return cross_validate(
-            estimator,
-            X,
-            y,
-            cv=splits,
-            scoring=scoring,
-            return_train_score=return_train_score,
-            return_estimator=return_estimator,
-            n_jobs=n_jobs,
-            error_score="raise",
-        )
 
 
 def tune_model(name: str, models: dict[str, Pipeline], X_train, y_train, splits, n_trials: int, n_jobs: int = 2, random_state: int = 42) -> tuple[optuna.Study, Pipeline, dict]:
@@ -587,90 +465,6 @@ def build_feature_selection_pipeline(base_pipeline: Pipeline, fraction: float, r
         memory=candidate.memory,
         verbose=candidate.verbose,
     )
-
-
-def evaluate_feature_selection(models: dict[str, Pipeline], X_train, y_train, splits, fractions: tuple = (1.0, 0.9, 0.75, 0.5), n_jobs: int = 2, random_state: int = 42) -> tuple[dict, pd.DataFrame]:
-    """Compare feature-selection configurations using cross-validation."""
-
-    candidates = {}
-    results = []
-
-    total = len(models) * len(fractions)
-    completed = 0
-    start = perf_counter()
-
-    for name, model in models.items():
-
-        print(f"\nEvaluating {name}", flush=True)
-
-        for fraction in fractions:
-
-            completed += 1
-
-            print(
-                f"[{completed}/{total}] "
-                f"Retaining {fraction:.0%} of features...",
-                flush=True,
-            )
-
-            pipeline = build_feature_selection_pipeline(
-                model,
-                fraction=fraction,
-                random_state=random_state,
-            )
-
-            scores = evaluate_cv(
-                pipeline,
-                X_train,
-                y_train,
-                splits,
-                n_jobs=n_jobs,
-                return_train_score=True,
-                return_estimator=True,
-            )
-
-            train_rmse = -scores["train_score"]
-            val_rmse = -scores["test_score"]
-
-            feature_counts = [
-                estimator.steps[-1][1].n_features_in_
-                for estimator in scores["estimator"]
-            ]
-
-            result = {
-                "model": name,
-                "feature_fraction": fraction,
-                "mean_n_features": np.mean(feature_counts),
-                "mean_train_rmse": train_rmse.mean(),
-                "mean_val_rmse": val_rmse.mean(),
-                "std_val_rmse": val_rmse.std(ddof=1),
-                "rmse_gap": val_rmse.mean() - train_rmse.mean(),
-                "mean_fit_seconds": scores["fit_time"].mean(),
-            }
-
-            candidates[(name, fraction)] = pipeline
-            results.append(result)
-
-            print(
-                f"  Features: {result['mean_n_features']:.1f} | "
-                f"Validation RMSE: ${result['mean_val_rmse']:,.2f}",
-                flush=True,
-            )
-
-    results_df = (
-        pd.DataFrame(results)
-        .sort_values("mean_val_rmse")
-        .reset_index(drop=True)
-    )
-
-    print(
-        f"\nFeature selection completed successfully.\n"
-        f"Configurations evaluated: {completed}/{total}\n"
-        f"Total time: {(perf_counter() - start) / 60:.2f} minutes",
-        flush=True,
-    )
-
-    return candidates, results_df
 
 
 def build_tuning_comparison(cv_results: pd.DataFrame, tuning_results: dict) -> pd.DataFrame:
@@ -917,3 +711,613 @@ def train_final_model(name: str, base_pipeline: Pipeline, previous_params: dict,
         "fit_seconds": fit_seconds,
         "total_seconds": total_seconds,
     }
+
+
+def build_pca_transformer(explained_variance: float = 0.95) -> PCA:
+    """Create a PCA transformer with automatic component selection."""
+
+    if not 0 < explained_variance < 1:
+        raise ValueError("Explained variance must be between 0 and 1.")
+
+    return PCA(
+        n_components=explained_variance,
+        svd_solver="full",
+        whiten=False,
+    ).set_output(transform="pandas")
+
+
+# model factory
+def build_pca_models(preprocessor_scaled, optimized_params: dict, explained_variance: float = 0.95, random_state: int = 42) -> dict[str, Pipeline]:
+    """Build PCA regression pipelines using previously optimized parameters."""
+
+    regressors = {
+        "HistGradientBoostingRegressor": HistGradientBoostingRegressor(
+            random_state=random_state,
+            early_stopping=False,
+        ),
+
+        "XGBRegressor": XGBRegressor(
+            objective="reg:squarederror",
+            tree_method="hist",
+            random_state=random_state,
+            n_jobs=-1,
+        ),
+
+        "RandomForestRegressor": RandomForestRegressor(
+            random_state=random_state,
+            n_jobs=-1,
+        ),
+    }
+
+    models = {}
+
+    for name, regressor in regressors.items():
+        params = {
+            key: value
+            for key, value in optimized_params[name].items()
+            if key != "n_clusters"
+        }
+
+        if not params:
+            raise ValueError(f"Insert optimized parameters for {name}.")
+
+        regressor.set_params(**params)
+
+        models[name] = make_pipeline(
+            clone(preprocessor_scaled),
+            build_pca_transformer(explained_variance),
+            regressor,
+        )
+
+    return models
+
+
+def suggest_pca_model_params(trial: optuna.Trial, name: str) -> dict:
+    """Suggest estimator hyperparameters for PCA-based regression."""
+
+    if name == "HistGradientBoostingRegressor":
+        return {
+            "learning_rate": trial.suggest_float("learning_rate", 0.025, 0.15, log=True),
+            "max_iter": trial.suggest_int("max_iter", 150, 600, step=50),
+            "max_leaf_nodes": trial.suggest_int("max_leaf_nodes", 15, 127, log=True),
+            "min_samples_leaf": trial.suggest_int("min_samples_leaf", 10, 80),
+            "l2_regularization": trial.suggest_float("l2_regularization", 1e-4, 100, log=True),
+        }
+
+    if name == "XGBRegressor":
+        return {
+            "n_estimators": trial.suggest_int("n_estimators", 100, 600, step=50),
+            "learning_rate": trial.suggest_float("learning_rate", 0.025, 0.2, log=True),
+            "max_depth": trial.suggest_int("max_depth", 3, 8),
+            "min_child_weight": trial.suggest_float("min_child_weight", 1, 30, log=True),
+            "subsample": trial.suggest_float("subsample", 0.65, 1.0),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.65, 1.0),
+            "reg_lambda": trial.suggest_float("reg_lambda", 0.05, 30, log=True),
+        }
+
+    if name == "RandomForestRegressor":
+        return {
+            "n_estimators": trial.suggest_int("n_estimators", 100, 300, step=50),
+            "max_depth": trial.suggest_categorical(
+                "max_depth", [None, 8, 12, 16, 20, 24, 32]
+            ),
+            "min_samples_leaf": trial.suggest_int("min_samples_leaf", 1, 12),
+            "max_features": trial.suggest_float("max_features", 0.45, 1.0),
+            "max_samples": trial.suggest_float("max_samples", 0.65, 1.0),
+        }
+
+    raise ValueError(f"Unsupported model: {name}")
+
+
+def configure_pca_pipeline(base_pipeline: Pipeline, params: dict) -> Pipeline:
+    """Clone a PCA pipeline and configure its regressor."""
+
+    pipeline = clone(base_pipeline)
+    prefix = pipeline.steps[-1][0] + "__"
+
+    pipeline.set_params(**{
+        prefix + key: value
+        for key, value in params.items()
+    })
+
+    return pipeline
+
+
+def tune_pca_model(name: str, base_pipeline: Pipeline, previous_params: dict, baseline_rmse: float, X, y, splits, n_trials: int = 30, n_jobs: int = 2, random_state: int = 42) -> dict:
+    """Optimize and evaluate a PCA regression pipeline without final fitting."""
+
+    def objective(trial: optuna.Trial) -> float:
+        params = suggest_pca_model_params(trial, name)
+
+        candidate = configure_pca_pipeline(
+            base_pipeline,
+            params,
+        )
+
+        scores = evaluate_cv(
+            candidate,
+            X,
+            y,
+            splits,
+            n_jobs=n_jobs,
+        )
+
+        return float(-scores["test_score"].mean())
+
+    start = perf_counter()
+
+    previous_params = {
+        key: value
+        for key, value in previous_params.items()
+        if key != "n_clusters"
+    }
+
+    print(
+        f"\nOptimizing PCA + {name}\n"
+        f"Trials: {n_trials} | Folds: {len(splits)}\n"
+        f"Baseline RMSE: ${baseline_rmse:,.2f}",
+        flush=True,
+    )
+
+    study = optuna.create_study(
+        study_name=f"pca_{name}",
+        direction="minimize",
+        sampler=TPESampler(seed=random_state),
+    )
+
+    # Reconsider previously optimized hyperparameters first.
+    study.enqueue_trial(previous_params)
+
+    study.optimize(
+        objective,
+        n_trials=n_trials,
+        n_jobs=1,
+        show_progress_bar=True,
+    )
+
+    tuning_seconds = perf_counter() - start
+
+    # Retain the previous configuration if optimization fails to improve it.
+    if study.best_value < baseline_rmse:
+
+        best_params = {
+            **previous_params,
+            **study.best_params,
+        }
+
+        best_pipeline = configure_pca_pipeline(
+            base_pipeline,
+            best_params,
+        )
+
+        print("\nOptimization improved validation RMSE.", flush=True)
+
+    else:
+        best_params = previous_params.copy()
+        best_pipeline = clone(base_pipeline)
+
+        print(
+            "\nNo improvement found. Retaining the previous configuration.",
+            flush=True,
+        )
+
+    print("\nEvaluating the selected configuration...", flush=True)
+
+    result, metrics = evaluate_pca_model(
+        name,
+        best_pipeline,
+        X,
+        y,
+        splits,
+        n_jobs=n_jobs,
+    )
+
+    result["baseline_val_rmse"] = baseline_rmse
+
+    result["improvement_pct"] = (
+        1 - result["mean_val_rmse"] / baseline_rmse
+    ) * 100
+
+    result["tuning_seconds"] = tuning_seconds
+    result["total_seconds"] = perf_counter() - start
+
+    print("\nPCA model optimization completed successfully.", flush=True)
+
+    return {
+        "model": name,
+        "pipeline": best_pipeline,
+        "best_params": best_params,
+        "study": study,
+        "cv_metrics": metrics,
+        "result": result,
+    }
+
+
+def cross_validate_models(models: dict[str, Pipeline], X_train, y_train, cv: KFold | None = None, n_jobs: int = 2, verbose: bool = True) -> pd.DataFrame:
+    """Evaluate regression pipelines using cross-validation and RMSE."""
+
+    if cv is None:
+        cv = KFold(n_splits=5, shuffle=True, random_state=42)
+
+    splits = list(cv.split(X_train, y_train))
+    results = []
+
+    total_models = len(models)
+    n_folds = len(splits)
+    process_start = perf_counter()
+
+    if verbose:
+        print(
+            f"Starting {n_folds}-fold cross-validation...\n"
+            f"Models: {total_models} | Total fits: {total_models * n_folds}\n",
+            flush=True,
+        )
+
+    with parallel_config(backend="loky", inner_max_num_threads=1):
+
+        for index, (name, model) in enumerate(models.items(), start=1):
+
+            if verbose:
+                print(
+                    f"[{index}/{total_models}] Cross-validating {name}...",
+                    flush=True,
+                )
+
+            start = perf_counter()
+            estimator = clone(model)
+
+            # Prevent nested parallelism.
+            thread_params = {
+                key: 1
+                for key in estimator.get_params(deep=True)
+                if key == "n_jobs" or key.endswith("__n_jobs")
+            }
+            estimator.set_params(**thread_params)
+
+            scores = cross_validate(
+                estimator,
+                X_train,
+                y_train,
+                cv=splits,
+                scoring="neg_root_mean_squared_error",
+                return_train_score=True,
+                n_jobs=n_jobs,
+                error_score="raise",
+            )
+
+            train_rmse = -scores["train_score"]
+            val_rmse = -scores["test_score"]
+
+            results.append({
+                "model": name,
+                "mean_train_rmse": train_rmse.mean(),
+                "mean_val_rmse": val_rmse.mean(),
+                "std_val_rmse": val_rmse.std(ddof=1),
+                "rmse_gap": val_rmse.mean() - train_rmse.mean(),
+                "mean_fit_seconds": scores["fit_time"].mean(),
+            })
+
+            if verbose:
+                elapsed = perf_counter() - start
+
+                print(
+                    f"  All {n_folds} folds completed in {elapsed:.2f}s.\n"
+                    f"  Mean training RMSE:   ${train_rmse.mean():,.2f}\n"
+                    f"  Mean validation RMSE: ${val_rmse.mean():,.2f}\n"
+                    f"  Validation RMSE SD:   ${val_rmse.std(ddof=1):,.2f}\n",
+                    flush=True,
+                )
+
+    results_df = (
+        pd.DataFrame(results)
+        .sort_values("mean_val_rmse")
+        .reset_index(drop=True)
+    )
+
+    if verbose:
+        elapsed = perf_counter() - process_start
+
+        print(
+            f"Cross-validation completed successfully.\n"
+            f"Models evaluated: {total_models}/{total_models}\n"
+            f"Total fits completed: {total_models * n_folds}\n"
+            f"Total execution time: {elapsed:.2f}s",
+            flush=True,
+        )
+
+    return results_df
+
+
+def evaluate_cv(estimator: Pipeline, X, y, splits, n_jobs: int = 2, return_train_score: bool = False, return_estimator: bool = False, scoring="neg_root_mean_squared_error") -> dict:
+    """Evaluate a pipeline using fixed cross-validation splits."""
+
+    estimator = clone(estimator)
+
+    # Prevent nested parallelism.
+    thread_params = {
+        key: 1
+        for key in estimator.get_params(deep=True)
+        if key == "n_jobs" or key.endswith("__n_jobs")
+    }
+
+    estimator.set_params(**thread_params)
+
+    with threadpool_limits(limits=1), parallel_config(
+        backend="loky",
+        inner_max_num_threads=1,
+    ):
+        return cross_validate(
+            estimator,
+            X,
+            y,
+            cv=splits,
+            scoring=scoring,
+            return_train_score=return_train_score,
+            return_estimator=return_estimator,
+            n_jobs=n_jobs,
+            error_score="raise",
+        )
+
+
+def evaluate_feature_selection(models: dict[str, Pipeline], X_train, y_train, splits, fractions: tuple = (1.0, 0.9, 0.75, 0.5), n_jobs: int = 2, random_state: int = 42) -> tuple[dict, pd.DataFrame]:
+    """Compare feature-selection configurations using cross-validation."""
+
+    candidates = {}
+    results = []
+
+    total = len(models) * len(fractions)
+    completed = 0
+    start = perf_counter()
+
+    for name, model in models.items():
+
+        print(f"\nEvaluating {name}", flush=True)
+
+        for fraction in fractions:
+
+            completed += 1
+
+            print(
+                f"[{completed}/{total}] "
+                f"Retaining {fraction:.0%} of features...",
+                flush=True,
+            )
+
+            pipeline = build_feature_selection_pipeline(
+                model,
+                fraction=fraction,
+                random_state=random_state,
+            )
+
+            scores = evaluate_cv(
+                pipeline,
+                X_train,
+                y_train,
+                splits,
+                n_jobs=n_jobs,
+                return_train_score=True,
+                return_estimator=True,
+            )
+
+            train_rmse = -scores["train_score"]
+            val_rmse = -scores["test_score"]
+
+            feature_counts = [
+                estimator.steps[-1][1].n_features_in_
+                for estimator in scores["estimator"]
+            ]
+
+            result = {
+                "model": name,
+                "feature_fraction": fraction,
+                "mean_n_features": np.mean(feature_counts),
+                "mean_train_rmse": train_rmse.mean(),
+                "mean_val_rmse": val_rmse.mean(),
+                "std_val_rmse": val_rmse.std(ddof=1),
+                "rmse_gap": val_rmse.mean() - train_rmse.mean(),
+                "mean_fit_seconds": scores["fit_time"].mean(),
+            }
+
+            candidates[(name, fraction)] = pipeline
+            results.append(result)
+
+            print(
+                f"  Features: {result['mean_n_features']:.1f} | "
+                f"Validation RMSE: ${result['mean_val_rmse']:,.2f}",
+                flush=True,
+            )
+
+    results_df = (
+        pd.DataFrame(results)
+        .sort_values("mean_val_rmse")
+        .reset_index(drop=True)
+    )
+
+    print(
+        f"\nFeature selection completed successfully.\n"
+        f"Configurations evaluated: {completed}/{total}\n"
+        f"Total time: {(perf_counter() - start) / 60:.2f} minutes",
+        flush=True,
+    )
+
+    return candidates, results_df
+
+
+# reusable PCA evaluation function
+def evaluate_pca_model(name: str, pipeline: Pipeline, X, y, splits, n_jobs: int = 2) -> tuple[dict, pd.DataFrame]:
+    """Evaluate regression performance and PCA dimensionality."""
+
+    scores = evaluate_cv(
+        pipeline,
+        X,
+        y,
+        splits,
+        n_jobs=n_jobs,
+        return_train_score=True,
+        return_estimator=True,
+        scoring=REGRESSION_SCORERS,
+    )
+
+    metrics = summarize_cv_metrics(scores)
+
+    pca_estimators = [
+        estimator.named_steps["pca"]
+        for estimator in scores["estimator"]
+    ]
+
+    result = {
+        "model": name,
+        "mean_original_features": np.mean([
+            pca.n_features_in_
+            for pca in pca_estimators
+        ]),
+        "mean_pca_components": np.mean([
+            pca.n_components_
+            for pca in pca_estimators
+        ]),
+        "mean_explained_variance": np.mean([
+            pca.explained_variance_ratio_.sum()
+            for pca in pca_estimators
+        ]),
+        "mean_train_rmse": metrics.loc["RMSE", "train_mean"],
+        "mean_val_rmse": metrics.loc["RMSE", "val_mean"],
+        "std_val_rmse": metrics.loc["RMSE", "val_std"],
+        "rmse_gap": (
+            metrics.loc["RMSE", "val_mean"]
+            - metrics.loc["RMSE", "train_mean"]
+        ),
+        "mean_val_mse": metrics.loc["MSE", "val_mean"],
+        "mean_val_mae": metrics.loc["MAE", "val_mean"],
+        "mean_val_medae": metrics.loc["MedAE", "val_mean"],
+        "mean_val_mape": metrics.loc["MAPE", "val_mean"],
+        "mean_val_r2": metrics.loc["R2", "val_mean"],
+        "mean_val_explained_variance": metrics.loc[
+            "Explained variance", "val_mean"
+        ],
+        "mean_fit_seconds": scores["fit_time"].mean(),
+    }
+
+    return result, metrics
+
+
+def style_pca_results(results: pd.DataFrame):
+    """Format PCA regression comparison results."""
+
+    formats = {
+        column: "${:,.2f}"
+        for column in results.columns
+        if any(metric in column for metric in ("rmse", "mae", "medae"))
+    }
+
+    formats.update({
+        "mean_val_mse": "{:,.2f}",
+        "mean_original_features": "{:.1f}",
+        "mean_pca_components": "{:.1f}",
+        "mean_explained_variance": "{:.2%}",
+        "mean_val_mape": "{:.2%}",
+        "mean_val_r2": "{:.4f}",
+        "mean_val_explained_variance": "{:.4f}",
+        "mean_fit_seconds": "{:.2f}",
+    })
+
+    return (
+        results.style
+        .format(formats)
+        .background_gradient(
+            subset=["mean_val_rmse"],
+            cmap="RdYlGn_r",
+        )
+    )
+
+
+def evaluate_pca_models(models: dict[str, Pipeline], X, y, splits, n_jobs: int = 2) -> tuple[pd.DataFrame, dict]:
+    """Compare PCA regression models using identical CV splits."""
+
+    results = []
+    detailed_metrics = {}
+    total = len(models)
+    start = perf_counter()
+
+    for index, (name, pipeline) in enumerate(models.items(), start=1):
+
+        print(f"\n[{index}/{total}] Evaluating PCA + {name}...", flush=True)
+
+        result, metrics = evaluate_pca_model(
+            name,
+            pipeline,
+            X,
+            y,
+            splits,
+            n_jobs=n_jobs,
+        )
+
+        results.append(result)
+        detailed_metrics[name] = metrics
+
+        print(
+            f"Original features: {result['mean_original_features']:.1f}\n"
+            f"PCA components: {result['mean_pca_components']:.1f}\n"
+            f"Explained variance: {result['mean_explained_variance']:.2%}\n"
+            f"Validation RMSE: ${result['mean_val_rmse']:,.2f}",
+            flush=True,
+        )
+
+        display(metrics.round(4))
+
+        print(f"{name} evaluation completed successfully.", flush=True)
+
+    results_df = (
+        pd.DataFrame(results)
+        .sort_values("mean_val_rmse")
+        .reset_index(drop=True)
+    )
+
+    print(
+        f"\nAll PCA models evaluated successfully.\n"
+        f"Total execution time: {perf_counter() - start:.2f}s",
+        flush=True,
+    )
+
+    return results_df, detailed_metrics
+
+
+def compare_final_models(selection_metrics: pd.DataFrame, extraction_metrics: pd.DataFrame) -> pd.DataFrame:
+    """Compare feature-selection and feature-extraction CV performance."""
+
+    comparison = pd.DataFrame({
+        "selection_train": selection_metrics["train_mean"],
+        "selection_val": selection_metrics["val_mean"],
+        "selection_val_std": selection_metrics["val_std"],
+        "extraction_train": extraction_metrics["train_mean"],
+        "extraction_val": extraction_metrics["val_mean"],
+        "extraction_val_std": extraction_metrics["val_std"],
+    })
+
+    direction = pd.Series({
+        "MSE": -1,
+        "RMSE": -1,
+        "MAE": -1,
+        "MedAE": -1,
+        "MAPE": -1,
+        "R2": 1,
+        "Explained variance": 1,
+    })
+
+    improvement = (
+        comparison["extraction_val"]
+        - comparison["selection_val"]
+    ) * direction
+
+    comparison["better_method"] = np.select(
+        [
+            np.isclose(improvement, 0),
+            improvement > 0,
+        ],
+        [
+            "Tie",
+            "Feature extraction",
+        ],
+        default="Feature selection",
+    )
+
+    return comparison

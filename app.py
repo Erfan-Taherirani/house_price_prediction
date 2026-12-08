@@ -288,11 +288,24 @@ def main():
     performance = st.container()
     submitted, features = block_group_form()
     try:
+        LOGGER.info("Project root: %s", ROOT)
+        LOGGER.info("Model path: %s", MODEL_PATH)
+        LOGGER.info("Model exists: %s", MODEL_PATH.is_file())
+
+        if not MODEL_PATH.is_file():
+            raise FileNotFoundError(
+                f"Model file does not exist: {MODEL_PATH}"
+            )
+
         model_revision = MODEL_PATH.stat().st_mtime_ns
         service = load_service(model_revision)
+
     except Exception:
-        LOGGER.exception("Could not load %s", MODEL_PATH)
-        st.error("The saved model could not be loaded. Check artifacts/models/final_model.joblib and the project's Python environment.")
+        LOGGER.exception("MODEL LOADING FAILED")
+        st.error(
+            "The saved model could not be loaded. "
+            "Please check the application logs."
+        )
         show_geography(None)
         return
     with performance:

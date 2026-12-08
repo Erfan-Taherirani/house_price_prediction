@@ -5,3 +5,4 @@ scikit-learn==1.9.1
 threadpoolctl==3.8.0
 numpy==2.5.4
 optuna==5.1.0
+xgboost==3.4.1

@@ -10,26 +10,19 @@ from threading import BoundedSemaphore
 import joblib
 import pandas as pd
 import streamlit as st
-from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
+from sklearn.metrics import (mean_absolute_error, r2_score,
+                             root_mean_squared_error)
 from threadpoolctl import ThreadpoolController
 
 from src.preprocessing import FEATURE_COLUMNS
 
-
 ROOT = Path(__file__).resolve().parent
-if ROOT == "/mnt/d/Data Career/Repos/house_price_prediction":
-    MODEL_PATH = ROOT / "artifacts" / "models" / "final_model.joblib"
-    TEST_PATH = ROOT / "data" / "processed" / "housing_test.csv"
-    TRAIN_PATH = ROOT / "data" / "processed" / "housing_train.csv"
-    BOUNDARY_PATH = ROOT / "data" / "california-boundary.geojson"
-    HERO_PATH = ROOT / "images" / "california-bungalow.webp"
-else:
-    ROOT = Path("./")
-    MODEL_PATH = ROOT / "artifacts" / "models" / "final_model.joblib"
-    TEST_PATH = ROOT / "data" / "processed" / "housing_test.csv"
-    TRAIN_PATH = ROOT / "data" / "processed" / "housing_train.csv"
-    BOUNDARY_PATH = ROOT / "data" / "california-boundary.geojson"
-    HERO_PATH = ROOT / "images" / "california-bungalow.webp"
+
+MODEL_PATH = ROOT / "artifacts" / "models" / "final_model.joblib"
+TEST_PATH = ROOT / "data" / "processed" / "housing_test.csv"
+TRAIN_PATH = ROOT / "data" / "processed" / "housing_train.csv"
+BOUNDARY_PATH = ROOT / "data" / "california-boundary.geojson"
+HERO_PATH = ROOT / "images" / "california-bungalow.webp"
 
 OCEAN_CATEGORIES = ("<1H OCEAN", "INLAND", "NEAR OCEAN", "NEAR BAY", "ISLAND")
 LOGGER = logging.getLogger(__name__)

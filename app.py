@@ -17,11 +17,20 @@ from src.preprocessing import FEATURE_COLUMNS
 
 
 ROOT = Path(__file__).resolve().parent
-MODEL_PATH = ROOT / "artifacts" / "models" / "final_model.joblib"
-TEST_PATH = ROOT / "data" / "processed" / "housing_test.csv"
-TRAIN_PATH = ROOT / "data" / "processed" / "housing_train.csv"
-BOUNDARY_PATH = ROOT / "data" / "california-boundary.geojson"
-HERO_PATH = ROOT / "images" / "california-bungalow.webp"
+if ROOT == "/mnt/d/Data Career/Repos/house_price_prediction":
+    MODEL_PATH = ROOT / "artifacts" / "models" / "final_model.joblib"
+    TEST_PATH = ROOT / "data" / "processed" / "housing_test.csv"
+    TRAIN_PATH = ROOT / "data" / "processed" / "housing_train.csv"
+    BOUNDARY_PATH = ROOT / "data" / "california-boundary.geojson"
+    HERO_PATH = ROOT / "images" / "california-bungalow.webp"
+else:
+    ROOT = Path("./")
+    MODEL_PATH = ROOT / "artifacts" / "models" / "final_model.joblib"
+    TEST_PATH = ROOT / "data" / "processed" / "housing_test.csv"
+    TRAIN_PATH = ROOT / "data" / "processed" / "housing_train.csv"
+    BOUNDARY_PATH = ROOT / "data" / "california-boundary.geojson"
+    HERO_PATH = ROOT / "images" / "california-bungalow.webp"
+
 OCEAN_CATEGORIES = ("<1H OCEAN", "INLAND", "NEAR OCEAN", "NEAR BAY", "ISLAND")
 LOGGER = logging.getLogger(__name__)
 

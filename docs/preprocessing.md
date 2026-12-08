@@ -1,203 +1,576 @@
-# California Housing — Preprocessing & Feature Data Card
+# California Housing --- Data Preprocessing Pipeline
 
-- **Dataset:** 1990 California census housing districts ·
-- **Task:** predict `median_house_value`
+## Table of Contents
+
+- [California Housing --- Data Preprocessing Pipeline](#california-housing-----data-preprocessing-pipeline)
+  - [Table of Contents](#table-of-contents)
+  - [1. Overview](#1-overview)
+  - [Final output                        26 model-ready numerical features](#final-output------------------------26-model-ready-numerical-features)
+  - [2. Input Data and Schema Validation](#2-input-data-and-schema-validation)
+    - [2.1 Input Features](#21-input-features)
+    - [2.2 HousingSchemaValidator](#22-housingschemavalidator)
+  - [3. Feature Transformation](#3-feature-transformation)
+    - [3.1 Ratio Feature Engineering](#31-ratio-feature-engineering)
+    - [3.2 Log Transformation](#32-log-transformation)
+    - [3.3 Housing Age RBF Transformation](#33-housing-age-rbf-transformation)
+    - [3.4 Geographical Cluster Similarity](#34-geographical-cluster-similarity)
+    - [3.5 Ocean Proximity Encoding](#35-ocean-proximity-encoding)
+    - [3.6 Original Housing Age](#36-original-housing-age)
+  - [4. Preprocessing Architecture](#4-preprocessing-architecture)
+  - [5. Output Features](#5-output-features)
+  - [6. Fitting and Inference](#6-fitting-and-inference)
+  - [7. Design Considerations and Limitations](#7-design-considerations-and-limitations)
+  - [8. References](#8-references)
+
+------------------------------------------------------------------------
 
 ## 1. Overview
 
-The source dataset contains **10 columns**: **9 predictors** and **1 target** (`median_house_value`). The fitted preprocessor turns the 9 predictors into **26 model-ready features**, provided that the training data contains all five expected ocean-proximity categories and that `n_clusters=10`.
+The preprocessing pipeline prepares the California Housing dataset for
+machine learning by validating the input schema, handling missing
+values, engineering informative features, transforming skewed
+distributions, encoding categorical variables, and scaling numerical
+features.
 
-| Feature family | Output count | Purpose |
-|---|---:|---|
-| Household and room ratios | 3 | Capture density and housing composition |
-| Log-transformed variables | 5 | Compress right-skewed magnitudes |
-| Housing-age RBF similarities | 2 | Represent nonlinear age effects |
-| Geographic cluster similarities | 10 | Encode proximity to learned location centers |
-| Ocean-proximity one-hot indicators | 5* | Represent categorical coastal context |
-| Original housing age | 1 | Retain age's untransformed numerical signal |
-| **Total** | **26*** | |
+The pipeline consists of two main components:
 
-\*One-hot output width is learned from training data, not hard-coded. If fewer than five categories are present during fitting, fewer than 26 features are produced. `median_house_value` is **never** included in the preprocessor inputs.
+1.  **`HousingSchemaValidator`:** A custom transformer responsible for
+    validating the input data and enforcing the expected feature schema.
+2.  **`ColumnsTransformer`:** A feature transformation component
+    containing eight parallel pipelines, each responsible for a specific
+    group of transformations.
 
-## 2. Input data card
+The original dataset contains nine predictor features and one target
+variable, `median_house_value`. After preprocessing, the nine predictors
+are transformed into **26 numerical features**.
 
-**Observation unit:** A California census district/block group, **not an individual house**. Values summarize housing and residents in the district.
+  -----------------------------------------------------------------------
+  Component                           Responsibility
+  ----------------------------------- -----------------------------------
+  `HousingSchemaValidator`            Input validation and schema
+                                      enforcement
 
-| Input field | Type | Meaning | Used for |
-|---|---|---|---|
-| `longitude` | Numeric | Geographic longitude | Cluster similarity |
-| `latitude` | Numeric | Geographic latitude | Cluster similarity |
-| `housing_median_age` | Numeric | Median housing age in the district | Age RBF; original age |
-| `total_rooms` | Numeric | Total rooms | Log; two ratios |
-| `total_bedrooms` | Numeric | Total bedrooms | Log; bedrooms/rooms ratio |
-| `population` | Numeric | District population | Log; two ratios |
-| `households` | Numeric | Number of households | Log; people/household ratio |
-| `median_income` | Numeric | District median-income measure | Log |
-| `ocean_proximity` | Categorical | Broad location category relative to ocean | One-hot encoding |
-| `median_house_value` | Numeric target | Median house value for the district | **Prediction target only** |
+  `ColumnsTransformer`                Imputation, feature engineering,
+                                      encoding, and scaling
 
-**Input contract:** a pandas DataFrame with **exactly the nine predictor columns**. The target is separated before preprocessing; column order may vary, but missing, extra, or duplicate columns are not accepted.
+  Final output                        26 model-ready numerical features
+  -----------------------------------------------------------------------
 
-## 3. Output feature data card
+The target variable, `median_house_value`, is kept separate from the
+preprocessing inputs and is used only as the prediction target during
+model training and evaluation.
 
-The names below follow `ColumnTransformer(verbose_feature_names_out=True)` and the project's custom feature naming functions.
+## 2. Input Data and Schema Validation
 
-| Group / output columns | Count | Computation and interpretation | Motivation |
-|---|---:|---|---|
-| `bedrooms_per_room__ratio` | 1 | `total_bedrooms / total_rooms` | Room composition: proportion of rooms that are bedrooms |
-| `people_per_room__ratio` | 1 | `population / total_rooms` | Occupancy density per room |
-| `people_per_household__ratio` | 1 | `population / households` | Approximate household size |
-| `log__total_rooms`, `log__total_bedrooms`, `log__population`, `log__households`, `log__median_income` | 5 | `log(1 + x)` for each input | Reduce the influence of large magnitudes and expose nonlinear relationships |
-| `age_rbf__age_similarity_16`, `age_rbf__age_similarity_35` | 2 | RBF similarity to ages 16 and 35 | Give models flexible age-related signals; centers are hypotheses to validate |
-| `cluster_similarity__cluster_0_similarity` … `cluster_similarity__cluster_9_similarity` | 10 | RBF similarity to each fitted K-means geographic center | Encode geographic neighborhoods beyond raw coordinates |
-| `ocean__ocean_proximity_<1H OCEAN`, `ocean__ocean_proximity_INLAND`, `ocean__ocean_proximity_ISLAND`, `ocean__ocean_proximity_NEAR BAY`, `ocean__ocean_proximity_NEAR OCEAN` | 5* | One binary indicator per fitted category | Represent non-ordinal ocean-proximity classes without assigning arbitrary numeric ranks |
-| `age_original__housing_median_age` | 1 | Imputed original median age | Retain the global age trend alongside the localized RBF representations |
+### 2.1 Input Features
 
-\*The five category names above reflect the conventional California housing dataset. The actual columns are determined by categories seen at fit time; inspect `preprocessor.get_feature_names_out()` for the authoritative list.
+The preprocessing pipeline receives the following nine predictor
+features:
 
-**Feature preservation:** raw `latitude`/`longitude`, raw room/population/income totals, and raw `ocean_proximity` are **not separately forwarded** to the model. They are represented through the engineered features listed above. Original housing age is explicitly retained.
+  -----------------------------------------------------------------------
+  Feature                 Description             Data type
+  ----------------------- ----------------------- -----------------------
+  `longitude`             Geographic longitude of Numerical
+                          the district            
 
-## 4. Transformation sequence
+  `latitude`              Geographic latitude of  Numerical
+                          the district            
 
-The project uses a scikit-learn `Pipeline` containing a schema validator followed by a `ColumnTransformer`. Each numerical feature branch is fitted on the **training set only**.
+  `housing_median_age`    Median age of houses in Numerical
+                          the district            
 
-### 4.1 Shared numeric preprocessing
+  `total_rooms`           Total number of rooms   Numerical
+                          in the district         
 
-1. Replace missing numerical values with the **training-set median** (`SimpleImputer(strategy="median", keep_empty_features=True)`).
-2. Apply the branch-specific transformation, if any.
-3. Apply `StandardScaler` **only when** `scale=True`.
+  `total_bedrooms`        Total number of         Numerical
+                          bedrooms in the         
+                          district                
 
-The default numeric pipeline is *median imputation plus optional standardization*. It is used to retain `housing_median_age` in the `age_original` branch. Because the input schema is fixed and all inputs are explicitly assigned, `ColumnTransformer(remainder="drop")` does **not** currently create additional default features.
+  `population`            Total population of the Numerical
+                          district                
 
-### 4.2 Ratio features (3)
+  `households`            Total number of         Numerical
+                          households in the       
+                          district                
 
-Each ratio uses its own imputed numerator and denominator. `safe_ratio` rejects denominators that are zero or negative instead of silently producing invalid values.
+  `median_income`         Median household income Numerical
+                          measure                 
 
-- **Bedrooms per room:** `total_bedrooms / total_rooms` — housing composition.
-- **People per room:** `population / total_rooms` — crowding or occupancy density.
-- **People per household:** `population / households` — household size.
+  `ocean_proximity`       Geographic proximity    Categorical
+                          category relative to    
+                          the ocean               
+  -----------------------------------------------------------------------
 
-These features express meaningful relationships that absolute counts alone may obscure.
+**Observation unit:** Each observation represents a California census
+district/block group rather than an individual residential property.
+Consequently, the features describe aggregated district-level
+characteristics.
 
-### 4.3 Log features (5)
+### 2.2 HousingSchemaValidator
 
-Apply `log1p(x) = log(1 + x)` to `total_rooms`, `total_bedrooms`, `population`, `households`, and `median_income`, after median imputation. Unlike `log(x)`, `log1p` is defined at zero. `safe_log1p` deliberately rejects negative inputs.
+`HousingSchemaValidator` is a custom transformer implemented to validate
+incoming data before any preprocessing operations take place.
 
-**Why:** large positive values can dominate numerical ranges; log compression can make variation across smaller districts more visible. Whether this improves predictions must be checked by cross-validation.
+Its primary purpose is to ensure that the input data follows the
+expected schema and contains valid feature types and values.
 
-### 4.4 Housing-age RBF features (2)
+The validator performs the following checks:
 
-For median age `a` and anchor age `c`, calculate
+  -----------------------------------------------------------------------
+  Validation                          Expected behavior
+  ----------------------------------- -----------------------------------
+  Input type                          Requires a pandas DataFrame
 
-$$
-\operatorname{RBF}(a,c)=\exp\big(-\gamma_{age}(a-c)^2\big),
-\quad c\in\{16,35\},\quad \gamma_{age}=0.1.
-$$
+  Required columns                    Ensures that all nine expected
+                                      predictors are present
 
-Similarity is highest when a district's age is near an anchor. These two features allow a model to distinguish age neighborhoods without requiring a purely linear relationship. **16 and 35 are chosen anchors, not verified modes**; validate them against the training distribution and predictive results. The original age is also retained.
+  Unexpected columns                  Rejects additional columns,
+                                      including an accidentally supplied
+                                      target
 
-### 4.5 Geographic `ClusterSimilarity` features (10)
+  Duplicate columns                   Rejects duplicated feature names
 
-After median imputation of `latitude` and `longitude`:
+  Column ordering                     Reorders columns to match the
+                                      predefined feature schema
 
-1. Fit K-means to **training coordinates only** (`n_clusters=10`, `n_init=10`, `random_state=42`).
-2. Save the 10 cluster centers as fitted transformer state.
-3. For each observation coordinate `p` and center `\mu_k`, calculate
+  Numerical data types                Rejects incompatible and Boolean
+                                      data types
 
-$$
-\operatorname{similarity}_k(p)=\exp\big(-\gamma_{geo}\lVert p-\mu_k\rVert^2\big),
-\quad \gamma_{geo}=0.1.
-$$
+  Infinite values                     Rejects positive and negative
+                                      infinity
 
-**Why:** locations near similar geographic centers may share characteristics associated with housing values. The result is a **continuous similarity**, not a hard cluster label. Geographic distances here are Euclidean **in latitude/longitude degrees**; they are not geodesic distances. Cluster count and gamma are tunable, not proven optimal.
+  Missing numerical values            Allows missing values for
+                                      subsequent imputation
 
-### 4.6 Ocean-proximity encoding (5*)
+  Categorical feature                 Requires string or categorical
+                                      values while allowing missing
+                                      entries
+  -----------------------------------------------------------------------
 
-Missing `ocean_proximity` values are filled with the most frequent training category, then `OneHotEncoder(drop=None, handle_unknown="ignore", sparse_output=False)` creates one binary column per learned category. No baseline category is dropped.
+The validator does not perform feature engineering or imputation.
+Instead, it establishes a consistent input structure and prevents
+invalid data from propagating through the subsequent transformations.
 
-**Why:** ocean proximity is nominal, not ordered. One-hot encoding avoids imposing artificial rank. When an unseen category arrives, all five learned ocean indicators are zero; the encoder does not refit or change output width. This behavior should be monitored because an unseen category has no separately learned meaning.
+## 3. Feature Transformation
 
-## 5. Optional scaling
+After validation, the data enters `ColumnsTransformer`, which applies
+eight independent transformation pipelines.
 
-One factory supports both alternatives: `make_preprocessor(scale=True)` and `make_preprocessor(scale=False)`.
+Each pipeline operates on its designated input features and produces a
+specific group of output features.
 
-| `scale` | Numeric processing | When to consider it |
-|---|---|---|
-| `True` | Median imputation → engineering → `StandardScaler` | Regularized linear models, SVMs, distance-sensitive estimators |
-| `False` | Median imputation → engineering; **no** numeric scaling | Tree ensembles and comparisons where original engineered scales are preferred |
+### 3.1 Ratio Feature Engineering
 
-One-hot indicators are **not scaled**. With `scale=True`, the already-computed RBF similarities are standardized, so their output values no longer remain restricted to `[0, 1]`. Scaling does **not** change the K-means fit: geographic cluster centers are learned from imputed, unscaled coordinates.
+Three pipelines are dedicated to extracting relationships between the
+original numerical features.
 
-## 6. Validation and failure behavior
+Each pipeline follows the same sequence:
 
-`HousingSchemaValidator` executes before feature engineering and enforces:
+1.  `SimpleImputer(strategy="median")` replaces missing values using the
+    median of each input feature.
+2.  `safe_ratio` calculates the corresponding ratio while handling
+    invalid denominators.
+3.  `StandardScaler` standardizes the resulting feature.
 
-| Validation rule | Expected behavior |
-|---|---|
-| Input is a pandas DataFrame | Reject other input types |
-| Exactly nine required feature names, no duplicates | Reject missing, unexpected, or duplicate columns |
-| Column order | Reorder to the canonical schema without mutating the input |
-| Numeric predictor dtypes | Reject text and boolean dtypes; allow compatible integer/float types |
-| Non-finite numeric values | Reject positive/negative infinity; allow missing values for imputation |
-| `ocean_proximity` dtype/content | Require strings or categorical values; allow missing values |
-| Invalid ratios or negative values in log inputs | Raise explicit errors in the corresponding transformer |
-| New category at inference | Encode as all zeros in the ocean-proximity block |
+The three engineered features are:
 
-The pipeline design also supports verification that **training and inference output feature names/order match** and that outputs contain only finite numeric values. These checks should be executed on the real train/test split; synthetic checks do not substitute for dataset-specific validation.
+  -------------------------------------------------------------------------------------------------------------
+  Pipeline                 Input features      Calculation                      Output
+  ------------------------ ------------------- -------------------------------- -------------------------------
+  `bedrooms_per_room`      `total_bedrooms`,   `total_bedrooms / total_rooms`   `bedrooms_per_room__ratio`
+                           `total_rooms`                                        
 
-**Known edge case:** A training column containing only missing values can cause median imputation to use a placeholder (because `keep_empty_features=True`). Review all-missing columns before fitting; zero ratio denominators will still be rejected.
+  `people_per_room`        `population`,       `population / total_rooms`       `people_per_room__ratio`
+                           `total_rooms`                                        
 
-## 7. Reproducible training and inference
+  `people_per_household`   `population`,       `population / households`        `people_per_household__ratio`
+                           `households`                                         
+  -------------------------------------------------------------------------------------------------------------
 
-```python
-# Split predictors and target before fitting preprocessing.
+These ratios capture relationships that cannot be represented adequately
+by absolute counts alone.
+
+-   **Bedrooms per room:** Represents the proportion of rooms that are
+    bedrooms and provides information about housing composition.
+-   **People per room:** Describes population density relative to the
+    available rooms.
+-   **People per household:** Estimates the average household size
+    within a district.
+
+The `safe_ratio` transformer prevents invalid calculations by rejecting
+zero or negative denominators.
+
+### 3.2 Log Transformation
+
+The `log` pipeline transforms five numerical features:
+
+-   `total_rooms`
+-   `total_bedrooms`
+-   `population`
+-   `households`
+-   `median_income`
+
+The transformation sequence consists of median imputation, logarithmic
+transformation using the custom `safe_log1p` function transformer, and
+standardization using `StandardScaler`.
+
+The logarithmic transformation is defined as:
+
+\[ x' = `\log`{=tex}(1+x) \]
+
+`safe_log1p` applies this transformation while rejecting negative input
+values.
+
+**Purpose:** Several numerical features in the California Housing
+dataset have right-skewed distributions. Logarithmic transformation
+compresses large values, reduces the influence of extreme magnitudes,
+and can make relationships between predictors and the target easier for
+machine learning algorithms to capture.
+
+The pipeline produces five features:
+
+-   `log__total_rooms`
+-   `log__total_bedrooms`
+-   `log__population`
+-   `log__households`
+-   `log__median_income`
+
+### 3.3 Housing Age RBF Transformation
+
+The `age_rbf` pipeline captures nonlinear relationships between housing
+age and the target by measuring similarity to two predefined reference
+ages.
+
+The pipeline receives `housing_median_age` and applies:
+
+1.  `SimpleImputer(strategy="median")`
+2.  `rbf_kernel`, a custom function transformer
+3.  `StandardScaler`
+
+The RBF transformation calculates similarity between the observed
+housing age and two reference values: 16 and 35.
+
+The mathematical formulation is:
+
+\[ `\operatorname{RBF}`{=tex}(a,c) =
+`\exp`{=tex}`\left`{=tex}(-`\gamma`{=tex}(a-c)\^2`\right`{=tex}) \]
+
+where:
+
+-   \(a\) is the observed median housing age.
+-   \(c\) is the reference age (16 or 35).
+-   (`\gamma`{=tex}) controls how quickly similarity decreases as the
+    distance from the reference age increases.
+
+The implementation uses (`\gamma=0.1`{=tex}).
+
+Two features are generated:
+
+-   `age_rbf__age_similarity_16`
+-   `age_rbf__age_similarity_35`
+
+These features allow the model to capture localized age-related patterns
+instead of relying exclusively on a linear relationship between housing
+age and house value.
+
+### 3.4 Geographical Cluster Similarity
+
+The `cluster_similarity` pipeline extracts geographical information from
+the `longitude` and `latitude` features using a custom transformer named
+`ClusterSimilarity`.
+
+Its transformation sequence consists of:
+
+1.  `SimpleImputer(strategy="median")`
+2.  `ClusterSimilarity`
+3.  `StandardScaler`
+
+The `ClusterSimilarity` transformer uses K-Means clustering to identify
+ten geographical cluster centers from the training coordinates.
+
+The clustering configuration uses:
+
+  Parameter                                Value
+  -------------------------------------- -------
+  Number of clusters (`n_clusters`)           10
+  Number of initializations (`n_init`)        10
+  Random state                                42
+  Similarity kernel                          RBF
+
+After fitting K-Means, the transformer calculates the similarity of each
+observation to the ten learned cluster centers.
+
+For an observation (p) and a cluster center (`\mu`{=tex}\_k), the
+similarity is calculated as:
+
+\[ S_k(p)= `\exp`{=tex}`\left`{=tex}(
+-`\gamma`{=tex}\_{`\text{geo}`{=tex}}
+`\left`{=tex}\|p-`\mu`{=tex}\_k`\right`{=tex}\|\^2 `\right`{=tex}) \]
+
+where:
+
+-   \(p\) represents the geographical coordinates of an observation.
+-   (`\mu`{=tex}\_k) represents the center of cluster (k).
+-   (`\gamma`{=tex}\_{`\text{geo}`{=tex}}=0.1) controls the similarity
+    decay.
+
+The output consists of ten continuous similarity features:
+
+-   `cluster_similarity__cluster_0_similarity`
+-   `cluster_similarity__cluster_1_similarity`
+-   `cluster_similarity__cluster_2_similarity`
+-   `cluster_similarity__cluster_3_similarity`
+-   `cluster_similarity__cluster_4_similarity`
+-   `cluster_similarity__cluster_5_similarity`
+-   `cluster_similarity__cluster_6_similarity`
+-   `cluster_similarity__cluster_7_similarity`
+-   `cluster_similarity__cluster_8_similarity`
+-   `cluster_similarity__cluster_9_similarity`
+
+**Purpose:** Geographic coordinates can contain valuable information
+about housing markets. However, raw latitude and longitude may not
+adequately represent geographical patterns. Cluster similarity provides
+a more flexible representation by expressing each district's proximity
+to learned geographical centers.
+
+The clustering process is fitted using training coordinates only. The
+target variable is not used to determine the cluster centers.
+
+The distances in this implementation are Euclidean distances in
+latitude/longitude coordinate space, rather than geodesic distances.
+
+### 3.5 Ocean Proximity Encoding
+
+The `ocean` pipeline transforms the categorical feature
+`ocean_proximity` into numerical indicator features.
+
+Its transformation sequence consists of:
+
+1.  `SimpleImputer(strategy="most_frequent")` replaces missing
+    categorical values with the most frequent category.
+2.  `OneHotEncoder` creates a separate binary feature for each category.
+3.  `float_to_int` converts the resulting floating-point indicator
+    features into integer values.
+
+The expected categories are:
+
+-   `<1H OCEAN`
+-   `INLAND`
+-   `ISLAND`
+-   `NEAR BAY`
+-   `NEAR OCEAN`
+
+One-hot encoding is appropriate because ocean proximity is a nominal
+categorical variable. Its categories do not have a meaningful numerical
+order.
+
+The encoder uses `handle_unknown="ignore"`, allowing previously unseen
+categories to be handled without changing the fitted output structure.
+
+The resulting features are:
+
+-   `ocean__ocean_proximity_<1H OCEAN`
+-   `ocean__ocean_proximity_INLAND`
+-   `ocean__ocean_proximity_ISLAND`
+-   `ocean__ocean_proximity_NEAR BAY`
+-   `ocean__ocean_proximity_NEAR OCEAN`
+
+Each feature indicates whether an observation belongs to its
+corresponding ocean-proximity category.
+
+### 3.6 Original Housing Age
+
+The `age_original` pipeline retains the original housing-age information
+as an additional numerical feature.
+
+It receives `housing_median_age` and applies:
+
+1.  `SimpleImputer(strategy="median")`
+2.  `StandardScaler`
+
+The resulting feature is:
+
+`age_original__housing_median_age`
+
+Although the age feature is also used to generate the two RBF similarity
+features, retaining its original numerical representation allows the
+model to use both the overall age trend and localized age-related
+patterns.
+
+The feature is standardized rather than retained on its original
+numerical scale.
+
+## 4. Preprocessing Architecture
+
+The overall architecture consists of sequential schema validation
+followed by eight parallel transformation pipelines.
+
+``` mermaid
+flowchart TD
+    A["Input DataFrame<br/>9 predictor features"] --> B["HousingSchemaValidator"]
+    B --> C["ColumnsTransformer"]
+
+    C --> D["Ratio Features<br/>3 features"]
+    C --> E["Log Transformation<br/>5 features"]
+    C --> F["Age RBF<br/>2 features"]
+    C --> G["Cluster Similarity<br/>10 features"]
+    C --> H["Ocean Encoding<br/>5 features"]
+    C --> I["Original Age<br/>1 feature"]
+
+    D --> J["26 Model-Ready Features"]
+    E --> J
+    F --> J
+    G --> J
+    H --> J
+    I --> J
+```
+
+The eight branches and their output dimensions are summarized below.
+
+  Pipeline                 Main operation                      Output features
+  ------------------------ --------------------------------- -----------------
+  `bedrooms_per_room`      Bedroom-to-room ratio                             1
+  `people_per_room`        Population-to-room ratio                          1
+  `people_per_household`   Population-to-household ratio                     1
+  `log`                    Logarithmic transformation                        5
+  `age_rbf`                Age similarity using RBF                          2
+  `cluster_similarity`     Geographical cluster similarity                  10
+  `ocean`                  One-hot encoding                                  5
+  `age_original`           Imputation and standardization                    1
+  **Total**                                                             **26**
+
+All numerical branches apply `StandardScaler` after their respective
+transformations. The ocean-proximity branch produces integer-valued
+categorical indicators and does not require numerical standardization.
+
+## 5. Output Features
+
+The preprocessing pipeline transforms the original nine predictors into
+the following 26 features.
+
+    No. Output feature                               Feature group
+  ----- -------------------------------------------- --------------------
+      1 `bedrooms_per_room__ratio`                   Ratio
+      2 `people_per_room__ratio`                     Ratio
+      3 `people_per_household__ratio`                Ratio
+      4 `log__total_rooms`                           Log
+      5 `log__total_bedrooms`                        Log
+      6 `log__population`                            Log
+      7 `log__households`                            Log
+      8 `log__median_income`                         Log
+      9 `age_rbf__age_similarity_16`                 Age RBF
+     10 `age_rbf__age_similarity_35`                 Age RBF
+     11 `cluster_similarity__cluster_0_similarity`   Cluster similarity
+     12 `cluster_similarity__cluster_1_similarity`   Cluster similarity
+     13 `cluster_similarity__cluster_2_similarity`   Cluster similarity
+     14 `cluster_similarity__cluster_3_similarity`   Cluster similarity
+     15 `cluster_similarity__cluster_4_similarity`   Cluster similarity
+     16 `cluster_similarity__cluster_5_similarity`   Cluster similarity
+     17 `cluster_similarity__cluster_6_similarity`   Cluster similarity
+     18 `cluster_similarity__cluster_7_similarity`   Cluster similarity
+     19 `cluster_similarity__cluster_8_similarity`   Cluster similarity
+     20 `cluster_similarity__cluster_9_similarity`   Cluster similarity
+     21 `ocean__ocean_proximity_<1H OCEAN`           Categorical
+     22 `ocean__ocean_proximity_INLAND`              Categorical
+     23 `ocean__ocean_proximity_ISLAND`              Categorical
+     24 `ocean__ocean_proximity_NEAR BAY`            Categorical
+     25 `ocean__ocean_proximity_NEAR OCEAN`          Categorical
+     26 `age_original__housing_median_age`           Original age
+
+The output dimension is calculated as:
+
+$3+5+2+10+5+1=\boxed{26}{=tex}$
+
+The five categorical features assume that all five ocean-proximity
+categories are present when fitting the encoder. The actual one-hot
+output dimension depends on the categories observed during fitting.
+
+The raw latitude, longitude, room counts, population, household counts,
+income, and categorical input are not independently forwarded to the
+final output. Their information is represented through the engineered
+features. Housing age is retained through its separate standardized
+representation.
+
+## 6. Fitting and Inference
+
+To prevent data leakage, all preprocessing components that learn
+information from the data must be fitted using the training set only.
+
+This includes:
+
+-   Median and most-frequent imputation statistics.
+-   StandardScaler means and standard deviations.
+-   K-Means geographical cluster centers.
+-   OneHotEncoder category definitions.
+
+A typical preprocessing workflow is:
+
+``` python
+# Separate predictors and target
 X = housing.drop(columns="median_house_value")
 y = housing["median_house_value"]
 
-# Use an already-created train/test split: X_train, X_test, y_train, y_test.
-preprocessor = make_preprocessor(scale=True)
-X_train_prepared = preprocessor.fit_transform(X_train)
+# Fit the complete preprocessing pipeline on training data
+preprocessor.fit(X_train)
+
+# Transform training and test data
+X_train_prepared = preprocessor.transform(X_train)
 X_test_prepared = preprocessor.transform(X_test)
 
-assert X_train_prepared.columns.equals(X_test_prepared.columns)
-assert X_train_prepared.shape[1] == 26  # Only when five ocean categories were learned.
-
-# Fit once; never call fit/fit_transform on future production observations.
+# Transform new observations without refitting
 X_new_prepared = preprocessor.transform(X_new)
 ```
 
-**Reproducibility controls**
+The `fit` operation learns the transformation parameters, while
+`transform` applies the learned parameters to new observations.
 
-- The schema is explicit; branch names and output feature names are stable for the **same fitted pipeline**.
-- Imputation statistics, scaling parameters, ocean categories, and cluster centers are learned only from training data.
-- K-means has a fixed random state; the same data, code, and environment support repeatable fitting.
-- Model selection should use `Pipeline([("preprocessing", make_preprocessor(...)), ("model", estimator)])` during cross-validation to prevent preprocessing leakage between folds.
-- Store custom classes and functions in an importable module (for example, `src/preprocessing.py`), not only in an interactive notebook.
+During cross-validation, preprocessing should be included inside the
+estimator pipeline so that imputation, scaling, clustering, and
+categorical encoding are fitted independently within each training fold.
 
-### Persist and reload the fitted preprocessor
+The fitted preprocessing pipeline should be persisted alongside the
+model or as part of the complete model pipeline. This ensures that
+inference uses the same learned transformations as training.
 
-```python
-from src.persistence import save_preprocessor, load_preprocessor
+Custom transformers and functions must remain available through their
+original importable Python modules when loading serialized artifacts.
 
-save_preprocessor(preprocessor)
-restored_preprocessor = load_preprocessor()
-X_new_prepared = restored_preprocessor.transform(X_new)
-```
+## 7. Design Considerations and Limitations
 
-The saved artifact contains the **fitted** preprocessing state and metadata such as the scikit-learn version and feature names. Load only trusted `joblib` artifacts and use matching code/dependency versions. For deployment, prefer saving the **complete fitted model pipeline** (preprocessing plus predictor) as a single versioned artifact.
+Several considerations are important when interpreting the preprocessing
+results:
 
-## 8. Limitations and next checks
+-   **Historical data:** The California Housing dataset represents 1990
+    census statistics. Its predictions should not be interpreted as
+    current individual-property valuations.
+-   **Aggregated observations:** Features describe census districts
+    rather than individual houses.
+-   **Feature engineering:** Ratio, logarithmic, RBF, and
+    cluster-similarity transformations provide additional
+    representations, but their predictive contribution must be evaluated
+    using validation data.
+-   **Geographical distances:** The cluster-similarity transformer uses
+    Euclidean distances in latitude/longitude coordinates, which do not
+    represent true geographical distances.
+-   **Cluster configuration:** The number of clusters and similarity
+    parameters influence the geographical representation and should be
+    evaluated experimentally.
+-   **Categorical consistency:** The number of one-hot features depends
+    on the categories observed during fitting. An unseen category is
+    ignored by the fitted encoder.
+-   **Reproducibility:** Fitted preprocessing parameters must be reused
+    during inference. Refitting on new observations can change the
+    feature representation and introduce inconsistencies.
 
-- **26 features is a configuration-dependent count**, not an unconditional guarantee: 3 ratios + 5 logs + 2 age RBFs + 10 cluster similarities + 5 ocean indicators + 1 original age.
-- **Engineered features are candidates, not proven improvements.** Use cross-validation and ablation studies to test whether each family improves out-of-sample performance.
-- Geographic similarity depends on degree-based distances; a projected/geodesic approach may be more appropriate for geographic fidelity.
-- A fixed input schema intentionally rejects newly added columns. A change to the source schema requires a reviewed code/model update and refitting.
-- The 1990 census data represents historical district statistics; it is not a reliable stand-in for present-day individual-house valuations.
+## 8. References
 
-## 9. References
-
-- [scikit-learn — ColumnTransformer](https://scikit-learn.org/stable/modules/generated/sklearn.compose.ColumnTransformer.html)
-- [scikit-learn — Pipeline and composite estimators](https://scikit-learn.org/stable/modules/compose.html)
-- [scikit-learn — OneHotEncoder](https://scikit-learn.org/stable/modules/generated/sklearn.preprocessing.OneHotEncoder.html)
-- [scikit-learn — RBF kernel](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.pairwise.rbf_kernel.html)
-- [scikit-learn — Model persistence and security](https://scikit-learn.org/stable/model_persistence.html)
+-   [Scikit-learn ---
+    ColumnTransformer](https://scikit-learn.org/stable/modules/generated/sklearn.compose.ColumnTransformer.html)
+-   [Scikit-learn --- Pipeline and Composite
+    Estimators](https://scikit-learn.org/stable/modules/compose.html)
+-   [Scikit-learn ---
+    OneHotEncoder](https://scikit-learn.org/stable/modules/generated/sklearn.preprocessing.OneHotEncoder.html)
+-   [Scikit-learn --- RBF
+    Kernel](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.pairwise.rbf_kernel.html)
+-   [Scikit-learn --- Model
+    Persistence](https://scikit-learn.org/stable/model_persistence.html)

@@ -215,7 +215,7 @@ def show_performance(service: PredictionService, model_revision: int):
         help="Mean absolute error is the average dollar difference from the recorded median.",
     )
     r2_card.metric(
-        "R²", f"{r2:.4f}", border=True,
+        "R² (%)", f"%{r2 * 100:.2f}", border=True,
         help="R-squared measures the share of variation in recorded medians explained by the model.",
     )
     st.caption(f"Measured across {count:,} held-out block groups. The error for any one group can be larger.")

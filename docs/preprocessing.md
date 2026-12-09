@@ -19,8 +19,6 @@
   - [4. Preprocessing Architecture](#4-preprocessing-architecture)
   - [5. Output Features](#5-output-features)
   - [6. Fitting and Inference](#6-fitting-and-inference)
-  - [7. Design Considerations and Limitations](#7-design-considerations-and-limitations)
-  - [8. References](#8-references)
 
 ------------------------------------------------------------------------
 
@@ -534,43 +532,3 @@ inference uses the same learned transformations as training.
 
 Custom transformers and functions must remain available through their
 original importable Python modules when loading serialized artifacts.
-
-## 7. Design Considerations and Limitations
-
-Several considerations are important when interpreting the preprocessing
-results:
-
--   **Historical data:** The California Housing dataset represents 1990
-    census statistics. Its predictions should not be interpreted as
-    current individual-property valuations.
--   **Aggregated observations:** Features describe census districts
-    rather than individual houses.
--   **Feature engineering:** Ratio, logarithmic, RBF, and
-    cluster-similarity transformations provide additional
-    representations, but their predictive contribution must be evaluated
-    using validation data.
--   **Geographical distances:** The cluster-similarity transformer uses
-    Euclidean distances in latitude/longitude coordinates, which do not
-    represent true geographical distances.
--   **Cluster configuration:** The number of clusters and similarity
-    parameters influence the geographical representation and should be
-    evaluated experimentally.
--   **Categorical consistency:** The number of one-hot features depends
-    on the categories observed during fitting. An unseen category is
-    ignored by the fitted encoder.
--   **Reproducibility:** Fitted preprocessing parameters must be reused
-    during inference. Refitting on new observations can change the
-    feature representation and introduce inconsistencies.
-
-## 8. References
-
--   [Scikit-learn ---
-    ColumnTransformer](https://scikit-learn.org/stable/modules/generated/sklearn.compose.ColumnTransformer.html)
--   [Scikit-learn --- Pipeline and Composite
-    Estimators](https://scikit-learn.org/stable/modules/compose.html)
--   [Scikit-learn ---
-    OneHotEncoder](https://scikit-learn.org/stable/modules/generated/sklearn.preprocessing.OneHotEncoder.html)
--   [Scikit-learn --- RBF
-    Kernel](https://scikit-learn.org/stable/modules/generated/sklearn.metrics.pairwise.rbf_kernel.html)
--   [Scikit-learn --- Model
-    Persistence](https://scikit-learn.org/stable/model_persistence.html)
